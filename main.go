@@ -23,14 +23,17 @@ type gui struct {
 	window fyne.Window
 	server *sse.Server
 
-	addressEntry *widget.Entry
-	startButton  *widget.Button
-	stopButton   *widget.Button
-	copyButton   *widget.Button
-	urlEntry     *widget.Entry
-	statusLabel  *widget.Label
-	clientsLabel *widget.Label
-	sentLabel    *widget.Label
+	addressEntry   *widget.Entry
+	startButton    *widget.Button
+	stopButton     *widget.Button
+	copyButton     *widget.Button
+	copyCurlButton *widget.Button
+	urlEntry       *widget.Entry
+	eventNameEntry *widget.Entry
+	eventIDEntry   *widget.Entry
+	statusLabel    *widget.Label
+	clientsLabel   *widget.Label
+	sentLabel      *widget.Label
 
 	manualEntry *widget.Entry
 	manualSend  *widget.Button
@@ -46,9 +49,10 @@ type gui struct {
 
 	logEntry *widget.Entry
 
-	playMu     sync.Mutex
-	playCancel context.CancelFunc
-	playing    bool
+	playMu        sync.Mutex
+	playCancel    context.CancelFunc
+	playing       bool
+	manualSending bool
 }
 
 func newGUI(application fyne.App) *gui {
@@ -57,8 +61,9 @@ func newGUI(application fyne.App) *gui {
 		window: application.NewWindow("SSE Tools"),
 	}
 	g.server = sse.NewServer(g.clientsChanged)
+	g.server.SetStateChangeHandler(g.serverStoppedUnexpectedly)
 	g.build()
-	g.window.Resize(fyne.NewSize(940, 780))
+	g.window.Resize(fyne.NewSize(1000, 850))
 	g.window.SetCloseIntercept(func() {
 		g.stopPlayback()
 		if err := g.server.Stop(); err != nil {
@@ -70,17 +75,17 @@ func newGUI(application fyne.App) *gui {
 }
 
 func (g *gui) build() {
+	preferences := g.app.Preferences()
 	title := widget.NewLabelWithStyle("SSE 流式数据调试工具", fyne.TextAlignLeading, fyne.TextStyle{Bold: true})
-	subtitle := widget.NewLabel("启动本地服务器，通过 GUI 手动或定时向所有已连接客户端发送事件")
+	subtitle := widget.NewLabel("启动服务并连接客户端后，手动或定时向所有客户端广播标准 SSE 事件")
 	subtitle.Wrapping = fyne.TextWrapWord
 
 	g.addressEntry = widget.NewEntry()
-	g.addressEntry.SetText("127.0.0.1:8080")
+	g.addressEntry.SetText(preferences.StringWithFallback("server.address", "127.0.0.1:8080"))
 	g.addressEntry.SetPlaceHolder("例如 127.0.0.1:8080 或 :8080")
 	g.startButton = widget.NewButton("启动服务", g.startServer)
 	g.stopButton = widget.NewButton("停止服务", g.stopServer)
 	g.stopButton.Disable()
-
 	addressRow := container.NewBorder(
 		nil,
 		nil,
@@ -93,26 +98,43 @@ func (g *gui) build() {
 	g.urlEntry.SetPlaceHolder("服务启动后显示 SSE 连接地址")
 	g.urlEntry.Disable()
 	g.copyButton = widget.NewButton("复制地址", g.copyURL)
+	g.copyCurlButton = widget.NewButton("复制 curl 命令", g.copyCurl)
 	g.copyButton.Disable()
-	urlRow := container.NewBorder(nil, nil, widget.NewLabel("SSE 地址"), g.copyButton, g.urlEntry)
+	g.copyCurlButton.Disable()
+	urlRow := container.NewBorder(nil, nil, widget.NewLabel("SSE 地址"), container.NewHBox(g.copyButton, g.copyCurlButton), g.urlEntry)
+
+	g.eventNameEntry = widget.NewEntry()
+	g.eventNameEntry.SetPlaceHolder("可选，例如 message")
+	g.eventIDEntry = widget.NewEntry()
+	g.eventIDEntry.SetPlaceHolder("可选，同一批事件可使用固定 ID")
+	eventNameRow := container.NewBorder(nil, nil, widget.NewLabel("事件名称 event"), nil, g.eventNameEntry)
+	eventIDRow := container.NewBorder(nil, nil, widget.NewLabel("事件 ID"), nil, g.eventIDEntry)
+	eventFields := container.NewGridWithColumns(2, eventNameRow, eventIDRow)
 
 	g.statusLabel = widget.NewLabel("状态：未启动")
 	g.clientsLabel = widget.NewLabel("客户端：0")
 	g.sentLabel = widget.NewLabel("已发送：0 段")
 	statusRow := container.NewHBox(g.statusLabel, widget.NewSeparator(), g.clientsLabel, widget.NewSeparator(), g.sentLabel)
-
-	serverCard := widget.NewCard("", "", container.NewVBox(title, subtitle, widget.NewSeparator(), addressRow, urlRow, statusRow))
+	serverCard := widget.NewCard("", "", container.NewVBox(title, subtitle, widget.NewSeparator(), addressRow, urlRow, eventFields, statusRow))
 
 	g.manualEntry = widget.NewMultiLineEntry()
 	g.manualEntry.SetPlaceHolder("输入一段 SSE 数据。支持多行文本；每次点击发送会生成一个完整 SSE 事件。")
-	g.manualEntry.SetMinRowsVisible(13)
+	g.manualEntry.SetMinRowsVisible(12)
 	g.manualSend = widget.NewButton("发送这一段", g.sendManual)
+	g.manualSend.Disable()
+	textExample := widget.NewButton("文本示例", func() {
+		g.manualEntry.SetText("你好，这是一段通过 SSE 发送的流式文本。")
+	})
+	jsonExample := widget.NewButton("JSON 示例", func() {
+		g.eventNameEntry.SetText("message")
+		g.manualEntry.SetText(`{"id":"chunk-1","choices":[{"delta":{"content":"你好"}}]}`)
+	})
 	clearManual := widget.NewButton("清空输入", func() { g.manualEntry.SetText("") })
-	manualHint := widget.NewLabel("发送对象：所有已连接客户端。数据会自动按 SSE data 字段编码并立即刷新到客户端。")
+	manualHint := widget.NewLabel("发送对象：所有已连接客户端。多行文本会编码为多个 data 行，并立即刷新到客户端。")
 	manualHint.Wrapping = fyne.TextWrapWord
 	manualPanel := container.NewBorder(
 		container.NewVBox(manualHint, widget.NewSeparator()),
-		container.NewHBox(g.manualSend, clearManual),
+		container.NewHBox(g.manualSend, textExample, jsonExample, clearManual),
 		nil,
 		nil,
 		container.NewPadded(g.manualEntry),
@@ -120,29 +142,31 @@ func (g *gui) build() {
 
 	g.scriptEntry = widget.NewMultiLineEntry()
 	g.scriptEntry.SetPlaceHolder("第一段数据\n\n第二段数据\n\n第三段数据")
-	g.scriptEntry.SetMinRowsVisible(11)
+	g.scriptEntry.SetMinRowsVisible(10)
 	g.delimiterEntry = widget.NewEntry()
-	g.delimiterEntry.SetText(`\n\n`)
+	g.delimiterEntry.SetText(preferences.StringWithFallback("playback.delimiter", `\n\n`))
 	g.delimiterEntry.SetPlaceHolder(`默认 \n\n，也可使用 --- 等自定义文本`)
 	g.intervalEntry = widget.NewEntry()
-	g.intervalEntry.SetText("500")
+	g.intervalEntry.SetText(preferences.StringWithFallback("playback.interval", "500"))
 	g.intervalEntry.SetPlaceHolder("0 到 3600000 毫秒")
 	g.previewLabel = widget.NewLabel("共 0 段")
 	g.playProgress = widget.NewProgressBar()
 	g.playStatus = widget.NewLabel("尚未开始")
 	g.playButton = widget.NewButton("开始定时发送", g.startPlayback)
+	g.playButton.Disable()
 	g.cancelButton = widget.NewButton("停止发送", g.stopPlayback)
 	g.cancelButton.Disable()
+	autoExample := widget.NewButton("填入 AI 流式 JSON 示例", g.fillAutoExample)
 
 	delimiterRow := container.NewBorder(nil, nil, widget.NewLabel("分段分隔符"), nil, g.delimiterEntry)
 	intervalRow := container.NewBorder(nil, nil, widget.NewLabel("段间间隔（毫秒）"), nil, g.intervalEntry)
 	settingsRow := container.NewGridWithColumns(2, delimiterRow, intervalRow)
-	autoHint := widget.NewLabel("第一段立即发送，之后按设定间隔逐段发送。分隔符支持 \\n、\\r、\\t 转义；多行数据也可放在同一段中。")
+	autoHint := widget.NewLabel("第一段立即发送，之后按设定间隔逐段发送。分隔符支持 \\n、\\r、\\t 转义；多行数据可放在同一段中。")
 	autoHint.Wrapping = fyne.TextWrapWord
 	autoControls := container.NewVBox(
 		autoHint,
 		settingsRow,
-		g.previewLabel,
+		container.NewBorder(nil, nil, nil, autoExample, g.previewLabel),
 		widget.NewSeparator(),
 	)
 	autoFooter := container.NewVBox(
@@ -163,7 +187,8 @@ func (g *gui) build() {
 	g.logEntry = widget.NewMultiLineEntry()
 	g.logEntry.SetMinRowsVisible(5)
 	g.logEntry.Disable()
-	logCard := widget.NewCard("运行日志", "", g.logEntry)
+	clearLogs := widget.NewButton("清空日志", func() { g.logEntry.SetText("") })
+	logCard := widget.NewCard("运行日志（最新在上方）", "", container.NewBorder(nil, nil, nil, clearLogs, g.logEntry))
 
 	g.window.SetContent(container.NewBorder(
 		container.NewVBox(serverCard, widget.NewSeparator()),
@@ -180,12 +205,11 @@ func (g *gui) startServer() {
 		dialog.ShowError(err, g.window)
 		return
 	}
-	g.addressEntry.Disable()
-	g.startButton.Disable()
-	g.stopButton.Enable()
-	g.copyButton.Enable()
+	g.app.Preferences().SetString("server.address", strings.TrimSpace(g.addressEntry.Text))
+	g.setServerControls(true)
 	g.urlEntry.SetText(g.server.URL())
 	g.statusLabel.SetText("状态：运行中")
+	g.updateSentCount()
 	g.log("服务已启动：" + g.server.URL())
 }
 
@@ -195,12 +219,38 @@ func (g *gui) stopServer() {
 		dialog.ShowError(err, g.window)
 		return
 	}
-	g.addressEntry.Enable()
-	g.startButton.Enable()
-	g.stopButton.Disable()
-	g.copyButton.Disable()
+	g.setServerControls(false)
 	g.statusLabel.SetText("状态：未启动")
 	g.log("服务已停止，所有客户端连接已断开")
+}
+
+func (g *gui) setServerControls(running bool) {
+	if running {
+		g.addressEntry.Disable()
+		g.startButton.Disable()
+		g.stopButton.Enable()
+		g.copyButton.Enable()
+		g.copyCurlButton.Enable()
+	} else {
+		g.addressEntry.Enable()
+		g.startButton.Enable()
+		g.stopButton.Disable()
+		g.copyButton.Disable()
+		g.copyCurlButton.Disable()
+		g.urlEntry.SetText("")
+		g.clientsLabel.SetText("客户端：0")
+	}
+	g.refreshSendButtons()
+}
+
+func (g *gui) serverStoppedUnexpectedly(err error) {
+	fyne.Do(func() {
+		g.stopPlayback()
+		g.setServerControls(false)
+		g.statusLabel.SetText("状态：异常停止")
+		g.log(err.Error())
+		dialog.ShowError(err, g.window)
+	})
 }
 
 func (g *gui) copyURL() {
@@ -212,9 +262,19 @@ func (g *gui) copyURL() {
 	g.log("已复制 SSE 地址")
 }
 
+func (g *gui) copyCurl() {
+	url := g.server.URL()
+	if url == "" {
+		return
+	}
+	g.window.Clipboard().SetContent("curl -N '" + url + "'")
+	g.log("已复制 curl 调试命令")
+}
+
 func (g *gui) clientsChanged(count int) {
 	fyne.Do(func() {
 		g.clientsLabel.SetText(fmt.Sprintf("客户端：%d", count))
+		g.refreshSendButtons()
 		g.log(fmt.Sprintf("客户端连接状态变化，当前共 %d 个", count))
 	})
 }
@@ -229,14 +289,23 @@ func (g *gui) sendManual() {
 		dialog.ShowError(sse.ErrNotRunning, g.window)
 		return
 	}
+	if g.server.ClientCount() == 0 {
+		dialog.ShowError(sse.ErrNoClients, g.window)
+		return
+	}
 
-	g.manualSend.Disable()
+	event := g.eventFor(data)
+	g.playMu.Lock()
+	g.manualSending = true
+	g.playMu.Unlock()
+	g.refreshSendButtons()
 	go func() {
-		err := g.server.Broadcast(data)
+		err := g.server.BroadcastEvent(event)
 		fyne.Do(func() {
-			if !g.isPlaying() {
-				g.manualSend.Enable()
-			}
+			g.playMu.Lock()
+			g.manualSending = false
+			g.playMu.Unlock()
+			g.refreshSendButtons()
 			if err != nil {
 				g.log("手动发送失败：" + err.Error())
 				dialog.ShowError(err, g.window)
@@ -246,6 +315,27 @@ func (g *gui) sendManual() {
 			g.log("手动发送成功：" + previewText(data))
 		})
 	}()
+}
+
+func (g *gui) eventFor(data string) sse.Event {
+	return sse.Event{
+		Name: strings.TrimSpace(g.eventNameEntry.Text),
+		ID:   strings.TrimSpace(g.eventIDEntry.Text),
+		Data: data,
+	}
+}
+
+func (g *gui) fillAutoExample() {
+	g.eventNameEntry.SetText("message")
+	g.delimiterEntry.SetText(`\n\n`)
+	g.intervalEntry.SetText("500")
+	g.scriptEntry.SetText(strings.Join([]string{
+		`{"id":"chunk-1","choices":[{"delta":{"content":"你好，"}}]}`,
+		`{"id":"chunk-2","choices":[{"delta":{"content":"这是"}}]}`,
+		`{"id":"chunk-3","choices":[{"delta":{"content":"模拟的流式响应"}}]}`,
+		`{"id":"chunk-4","choices":[{"delta":{},"finish_reason":"stop"}]}`,
+		`[DONE]`,
+	}, "\n\n"))
 }
 
 func (g *gui) updatePreview() {
@@ -258,7 +348,7 @@ func (g *gui) updatePreview() {
 		g.previewLabel.SetText("分段待检查：" + err.Error())
 		return
 	}
-	g.previewLabel.SetText(fmt.Sprintf("共 %d 段", len(segments)))
+	g.previewLabel.SetText(fmt.Sprintf("共 %d 段，每段生成一个事件", len(segments)))
 }
 
 func (g *gui) startPlayback() {
@@ -283,6 +373,9 @@ func (g *gui) startPlayback() {
 		dialog.ShowError(errors.New("段间间隔必须是 0 到 3600000 之间的整数毫秒数"), g.window)
 		return
 	}
+	eventTemplate := g.eventFor("")
+	g.app.Preferences().SetString("playback.delimiter", g.delimiterEntry.Text)
+	g.app.Preferences().SetString("playback.interval", strings.TrimSpace(g.intervalEntry.Text))
 
 	ctx, cancel := context.WithCancel(context.Background())
 	g.playMu.Lock()
@@ -293,18 +386,22 @@ func (g *gui) startPlayback() {
 	g.scriptEntry.Disable()
 	g.delimiterEntry.Disable()
 	g.intervalEntry.Disable()
-	g.playButton.Disable()
-	g.manualSend.Disable()
+	g.eventNameEntry.Disable()
+	g.eventIDEntry.Disable()
 	g.cancelButton.Enable()
+	g.refreshSendButtons()
 	g.playProgress.SetValue(0)
 	g.playStatus.SetText(fmt.Sprintf("准备发送 %d 段", len(segments)))
 	g.log(fmt.Sprintf("开始定时发送，共 %d 段，间隔 %d 毫秒", len(segments), intervalMilliseconds))
 
-	go g.runPlayback(ctx, segments, time.Duration(intervalMilliseconds)*time.Millisecond)
+	go g.runPlayback(ctx, segments, time.Duration(intervalMilliseconds)*time.Millisecond, eventTemplate)
 }
 
-func (g *gui) runPlayback(ctx context.Context, segments []string, interval time.Duration) {
-	defer fyne.Do(g.finishPlayback)
+func (g *gui) runPlayback(ctx context.Context, segments []string, interval time.Duration, eventTemplate sse.Event) {
+	completed := false
+	defer func() {
+		fyne.Do(func() { g.finishPlayback(completed) })
+	}()
 
 	for index, segment := range segments {
 		if index > 0 {
@@ -325,7 +422,9 @@ func (g *gui) runPlayback(ctx context.Context, segments []string, interval time.
 		default:
 		}
 
-		if err := g.server.Broadcast(segment); err != nil {
+		event := eventTemplate
+		event.Data = segment
+		if err := g.server.BroadcastEvent(event); err != nil {
 			if ctx.Err() == nil {
 				fyne.Do(func() {
 					g.log("定时发送中断：" + err.Error())
@@ -343,6 +442,7 @@ func (g *gui) runPlayback(ctx context.Context, segments []string, interval time.
 			g.log(fmt.Sprintf("定时发送第 %d 段成功：%s", current, previewText(segment)))
 		})
 	}
+	completed = true
 }
 
 func (g *gui) stopPlayback() {
@@ -351,14 +451,12 @@ func (g *gui) stopPlayback() {
 	g.playMu.Unlock()
 	if cancel != nil {
 		cancel()
-		fyne.Do(func() {
-			g.cancelButton.Disable()
-			g.playStatus.SetText("正在停止…")
-		})
+		g.cancelButton.Disable()
+		g.playStatus.SetText("正在停止…")
 	}
 }
 
-func (g *gui) finishPlayback() {
+func (g *gui) finishPlayback(completed bool) {
 	g.playMu.Lock()
 	wasPlaying := g.playing
 	g.playing = false
@@ -371,14 +469,34 @@ func (g *gui) finishPlayback() {
 	g.scriptEntry.Enable()
 	g.delimiterEntry.Enable()
 	g.intervalEntry.Enable()
-	g.playButton.Enable()
-	g.manualSend.Enable()
+	g.eventNameEntry.Enable()
+	g.eventIDEntry.Enable()
 	g.cancelButton.Disable()
-	if g.playProgress.Value < 1 {
-		g.playStatus.SetText("发送已停止")
-	} else {
+	g.refreshSendButtons()
+	if completed {
+		g.playProgress.SetValue(1)
 		g.playStatus.SetText("全部数据发送完成")
 		g.log("预填数据已全部发送完成")
+	} else {
+		g.playStatus.SetText("发送已停止或中断")
+	}
+}
+
+func (g *gui) refreshSendButtons() {
+	g.playMu.Lock()
+	playing := g.playing
+	manualSending := g.manualSending
+	g.playMu.Unlock()
+	available := g.server.Running() && g.server.ClientCount() > 0
+	if available && !playing {
+		g.playButton.Enable()
+	} else {
+		g.playButton.Disable()
+	}
+	if available && !playing && !manualSending {
+		g.manualSend.Enable()
+	} else {
+		g.manualSend.Disable()
 	}
 }
 
@@ -394,14 +512,13 @@ func (g *gui) updateSentCount() {
 
 func (g *gui) log(message string) {
 	line := fmt.Sprintf("[%s] %s", time.Now().Format("15:04:05"), message)
-	text := g.logEntry.Text
-	if text == "" {
+	if g.logEntry.Text == "" {
 		g.logEntry.SetText(line)
 		return
 	}
-	lines := strings.Split(text+"\n"+line, "\n")
+	lines := append([]string{line}, strings.Split(g.logEntry.Text, "\n")...)
 	if len(lines) > 120 {
-		lines = lines[len(lines)-120:]
+		lines = lines[:120]
 	}
 	g.logEntry.SetText(strings.Join(lines, "\n"))
 }

@@ -16,8 +16,15 @@ var (
 	ErrAlreadyRunning   = errors.New("SSE 服务已经启动")
 	ErrNotRunning       = errors.New("SSE 服务尚未启动")
 	ErrNoClients        = errors.New("当前没有已连接的客户端")
+	ErrSlowClient       = errors.New("客户端接收缓冲区已满，已断开慢客户端")
 	ErrUnsupportedReply = errors.New("当前连接不支持流式响应")
 )
+
+type Event struct {
+	Name string
+	ID   string
+	Data string
+}
 
 type Server struct {
 	mu              sync.RWMutex
@@ -26,6 +33,8 @@ type Server struct {
 	clients         map[*client]struct{}
 	running         bool
 	onClientsChange func(int)
+	onStateChange   func(error)
+	handlers        sync.WaitGroup
 	sentEvents      atomic.Uint64
 }
 
@@ -39,6 +48,12 @@ func NewServer(onClientsChange func(int)) *Server {
 		clients:         make(map[*client]struct{}),
 		onClientsChange: onClientsChange,
 	}
+}
+
+func (s *Server) SetStateChangeHandler(callback func(error)) {
+	s.mu.Lock()
+	s.onStateChange = callback
+	s.mu.Unlock()
 }
 
 func (s *Server) Start(address string) error {
@@ -61,13 +76,31 @@ func (s *Server) Start(address string) error {
 	httpServer := &http.Server{
 		Handler:           s.routes(),
 		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       0,
 	}
 	s.httpServer = httpServer
 	s.listener = listener
 	s.running = true
+	s.sentEvents.Store(0)
 
 	go func() {
-		_ = httpServer.Serve(listener)
+		serveErr := httpServer.Serve(listener)
+		s.mu.Lock()
+		if s.httpServer != httpServer {
+			s.mu.Unlock()
+			return
+		}
+		s.running = false
+		s.httpServer = nil
+		s.listener = nil
+		callback := s.onStateChange
+		s.mu.Unlock()
+
+		_ = httpServer.Close()
+		s.handlers.Wait()
+		if callback != nil && !errors.Is(serveErr, http.ErrServerClosed) {
+			callback(fmt.Errorf("SSE 服务异常停止: %w", serveErr))
+		}
 	}()
 	return nil
 }
@@ -84,7 +117,9 @@ func (s *Server) Stop() error {
 	s.listener = nil
 	s.mu.Unlock()
 
-	if err := httpServer.Close(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+	err := httpServer.Close()
+	s.handlers.Wait()
+	if err != nil && !errors.Is(err, http.ErrServerClosed) {
 		return fmt.Errorf("停止 SSE 服务失败: %w", err)
 	}
 	return nil
@@ -131,7 +166,14 @@ func (s *Server) SentEvents() uint64 {
 }
 
 func (s *Server) Broadcast(data string) error {
-	payload := FormatEvent(data)
+	return s.BroadcastEvent(Event{Data: data})
+}
+
+func (s *Server) BroadcastEvent(event Event) error {
+	payload, err := FormatSSEEvent(event)
+	if err != nil {
+		return err
+	}
 
 	s.mu.RLock()
 	if !s.running {
@@ -147,33 +189,81 @@ func (s *Server) Broadcast(data string) error {
 	if len(clients) == 0 {
 		return ErrNoClients
 	}
+
+	delivered := 0
+	slowClients := 0
 	for _, connectedClient := range clients {
 		select {
-		case connectedClient.queue <- payload:
 		case <-connectedClient.done:
+			continue
+		default:
+		}
+
+		select {
+		case connectedClient.queue <- payload:
+			delivered++
+		case <-connectedClient.done:
+		default:
+			s.removeClient(connectedClient)
+			slowClients++
 		}
 	}
-	s.sentEvents.Add(1)
+	if delivered > 0 {
+		s.sentEvents.Add(1)
+	}
+	if slowClients > 0 {
+		return fmt.Errorf("%w（本次 %d 个）", ErrSlowClient, slowClients)
+	}
+	if delivered == 0 {
+		return ErrNoClients
+	}
 	return nil
 }
 
 func FormatEvent(data string) []byte {
-	data = strings.ReplaceAll(data, "\r\n", "\n")
-	data = strings.ReplaceAll(data, "\r", "\n")
-	var event strings.Builder
-	for _, line := range strings.Split(data, "\n") {
-		event.WriteString("data: ")
-		event.WriteString(line)
-		event.WriteByte('\n')
+	payload, _ := FormatSSEEvent(Event{Data: data})
+	return payload
+}
+
+func FormatSSEEvent(event Event) ([]byte, error) {
+	if strings.ContainsAny(event.Name, "\r\n") {
+		return nil, errors.New("事件名称不能包含换行符")
 	}
-	event.WriteByte('\n')
-	return []byte(event.String())
+	if strings.ContainsAny(event.ID, "\r\n\x00") {
+		return nil, errors.New("事件 ID 不能包含换行符或 NUL 字符")
+	}
+
+	data := strings.ReplaceAll(event.Data, "\r\n", "\n")
+	data = strings.ReplaceAll(data, "\r", "\n")
+	var payload strings.Builder
+	if event.Name != "" {
+		payload.WriteString("event: ")
+		payload.WriteString(event.Name)
+		payload.WriteByte('\n')
+	}
+	if event.ID != "" {
+		payload.WriteString("id: ")
+		payload.WriteString(event.ID)
+		payload.WriteByte('\n')
+	}
+	for _, line := range strings.Split(data, "\n") {
+		payload.WriteString("data: ")
+		payload.WriteString(line)
+		payload.WriteByte('\n')
+	}
+	payload.WriteByte('\n')
+	return []byte(payload.String()), nil
 }
 
 func (s *Server) routes() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/sse", s.handleSSE)
 	mux.HandleFunc("/health", func(writer http.ResponseWriter, request *http.Request) {
+		if request.Method != http.MethodGet {
+			writer.Header().Set("Allow", http.MethodGet)
+			http.Error(writer, "仅支持 GET 请求", http.StatusMethodNotAllowed)
+			return
+		}
 		writer.Header().Set("Content-Type", "application/json; charset=utf-8")
 		_ = json.NewEncoder(writer).Encode(map[string]any{
 			"status":  "ok",
@@ -187,7 +277,7 @@ func (s *Server) routes() http.Handler {
 			return
 		}
 		writer.Header().Set("Content-Type", "text/plain; charset=utf-8")
-		_, _ = fmt.Fprintln(writer, "SSE Tools 服务运行中。SSE 地址: /sse")
+		_, _ = fmt.Fprintln(writer, "SSE Tools 服务运行中。SSE 地址: /sse，健康检查: /health")
 	})
 	return mux
 }
@@ -212,14 +302,17 @@ func (s *Server) handleSSE(writer http.ResponseWriter, request *http.Request) {
 	}
 
 	connectedClient := &client{
-		queue: make(chan []byte, 64),
+		queue: make(chan []byte, 256),
 		done:  make(chan struct{}),
 	}
 	if !s.addClient(connectedClient) {
 		http.Error(writer, ErrNotRunning.Error(), http.StatusServiceUnavailable)
 		return
 	}
-	defer s.removeClient(connectedClient)
+	defer func() {
+		s.removeClient(connectedClient)
+		s.handlers.Done()
+	}()
 
 	writer.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
 	writer.Header().Set("Cache-Control", "no-cache, no-transform")
@@ -229,6 +322,8 @@ func (s *Server) handleSSE(writer http.ResponseWriter, request *http.Request) {
 	writer.WriteHeader(http.StatusOK)
 	flusher.Flush()
 
+	heartbeat := time.NewTicker(15 * time.Second)
+	defer heartbeat.Stop()
 	for {
 		select {
 		case payload := <-connectedClient.queue:
@@ -236,6 +331,13 @@ func (s *Server) handleSSE(writer http.ResponseWriter, request *http.Request) {
 				return
 			}
 			flusher.Flush()
+		case <-heartbeat.C:
+			if _, err := writer.Write([]byte(": keep-alive\n\n")); err != nil {
+				return
+			}
+			flusher.Flush()
+		case <-connectedClient.done:
+			return
 		case <-request.Context().Done():
 			return
 		}
@@ -248,6 +350,7 @@ func (s *Server) addClient(connectedClient *client) bool {
 		s.mu.Unlock()
 		return false
 	}
+	s.handlers.Add(1)
 	s.clients[connectedClient] = struct{}{}
 	count := len(s.clients)
 	callback := s.onClientsChange
