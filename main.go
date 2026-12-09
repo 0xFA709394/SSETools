@@ -41,6 +41,7 @@ type gui struct {
 	scriptEntry    *widget.Entry
 	delimiterEntry *widget.Entry
 	intervalEntry  *widget.Entry
+	intervalsEntry *widget.Entry
 	previewLabel   *widget.Label
 	playButton     *widget.Button
 	cancelButton   *widget.Button
@@ -149,6 +150,9 @@ func (g *gui) build() {
 	g.intervalEntry = widget.NewEntry()
 	g.intervalEntry.SetText(preferences.StringWithFallback("playback.interval", "500"))
 	g.intervalEntry.SetPlaceHolder("0 到 3600000 毫秒")
+	g.intervalsEntry = widget.NewEntry()
+	g.intervalsEntry.SetText(preferences.StringWithFallback("playback.intervals", ""))
+	g.intervalsEntry.SetPlaceHolder("可选：500,1000,2000，数量为数据段数减 1")
 	g.previewLabel = widget.NewLabel("共 0 段")
 	g.playProgress = widget.NewProgressBar()
 	g.playStatus = widget.NewLabel("尚未开始")
@@ -159,13 +163,15 @@ func (g *gui) build() {
 	autoExample := widget.NewButton("填入 AI 流式 JSON 示例", g.fillAutoExample)
 
 	delimiterRow := container.NewBorder(nil, nil, widget.NewLabel("分段分隔符"), nil, g.delimiterEntry)
-	intervalRow := container.NewBorder(nil, nil, widget.NewLabel("段间间隔（毫秒）"), nil, g.intervalEntry)
+	intervalRow := container.NewBorder(nil, nil, widget.NewLabel("默认间隔（毫秒）"), nil, g.intervalEntry)
 	settingsRow := container.NewGridWithColumns(2, delimiterRow, intervalRow)
-	autoHint := widget.NewLabel("第一段立即发送，之后按设定间隔逐段发送。分隔符支持 \\n、\\r、\\t 转义；多行数据可放在同一段中。")
+	intervalsRow := container.NewBorder(nil, nil, widget.NewLabel("各段间隔（毫秒）"), nil, g.intervalsEntry)
+	autoHint := widget.NewLabel("第一段立即发送。各段间隔按顺序对应第 1→2、2→3 等相邻数据段，留空则使用默认间隔；支持中英文逗号。")
 	autoHint.Wrapping = fyne.TextWrapWord
 	autoControls := container.NewVBox(
 		autoHint,
 		settingsRow,
+		intervalsRow,
 		container.NewBorder(nil, nil, nil, autoExample, g.previewLabel),
 		widget.NewSeparator(),
 	)
@@ -177,6 +183,8 @@ func (g *gui) build() {
 
 	g.scriptEntry.OnChanged = func(string) { g.updatePreview() }
 	g.delimiterEntry.OnChanged = func(string) { g.updatePreview() }
+	g.intervalEntry.OnChanged = func(string) { g.updatePreview() }
+	g.intervalsEntry.OnChanged = func(string) { g.updatePreview() }
 	g.updatePreview()
 
 	tabs := container.NewAppTabs(
@@ -329,6 +337,7 @@ func (g *gui) fillAutoExample() {
 	g.eventNameEntry.SetText("message")
 	g.delimiterEntry.SetText(`\n\n`)
 	g.intervalEntry.SetText("500")
+	g.intervalsEntry.SetText("500,1000,1500,2000")
 	g.scriptEntry.SetText(strings.Join([]string{
 		`{"id":"chunk-1","choices":[{"delta":{"content":"你好，"}}]}`,
 		`{"id":"chunk-2","choices":[{"delta":{"content":"这是"}}]}`,
@@ -336,6 +345,14 @@ func (g *gui) fillAutoExample() {
 		`{"id":"chunk-4","choices":[{"delta":{},"finish_reason":"stop"}]}`,
 		`[DONE]`,
 	}, "\n\n"))
+}
+
+func (g *gui) defaultInterval() (time.Duration, error) {
+	milliseconds, err := strconv.ParseInt(strings.TrimSpace(g.intervalEntry.Text), 10, 64)
+	if err != nil || milliseconds < 0 || milliseconds > 3600000 {
+		return 0, errors.New("默认间隔必须是 0 到 3600000 之间的整数毫秒数")
+	}
+	return time.Duration(milliseconds) * time.Millisecond, nil
 }
 
 func (g *gui) updatePreview() {
@@ -348,7 +365,21 @@ func (g *gui) updatePreview() {
 		g.previewLabel.SetText("分段待检查：" + err.Error())
 		return
 	}
-	g.previewLabel.SetText(fmt.Sprintf("共 %d 段，每段生成一个事件", len(segments)))
+	defaultInterval, err := g.defaultInterval()
+	if err != nil {
+		g.previewLabel.SetText("间隔待检查：" + err.Error())
+		return
+	}
+	intervals, err := sse.ParseIntervals(g.intervalsEntry.Text, len(segments)-1, defaultInterval)
+	if err != nil {
+		g.previewLabel.SetText("间隔待检查：" + err.Error())
+		return
+	}
+	if strings.TrimSpace(g.intervalsEntry.Text) == "" {
+		g.previewLabel.SetText(fmt.Sprintf("共 %d 段，统一间隔 %d 毫秒", len(segments), defaultInterval.Milliseconds()))
+	} else {
+		g.previewLabel.SetText(fmt.Sprintf("共 %d 段，已配置 %d 个逐段间隔", len(segments), len(intervals)))
+	}
 }
 
 func (g *gui) startPlayback() {
@@ -368,14 +399,20 @@ func (g *gui) startPlayback() {
 		dialog.ShowError(err, g.window)
 		return
 	}
-	intervalMilliseconds, err := strconv.ParseInt(strings.TrimSpace(g.intervalEntry.Text), 10, 64)
-	if err != nil || intervalMilliseconds < 0 || intervalMilliseconds > 3600000 {
-		dialog.ShowError(errors.New("段间间隔必须是 0 到 3600000 之间的整数毫秒数"), g.window)
+	defaultInterval, err := g.defaultInterval()
+	if err != nil {
+		dialog.ShowError(err, g.window)
+		return
+	}
+	intervals, err := sse.ParseIntervals(g.intervalsEntry.Text, len(segments)-1, defaultInterval)
+	if err != nil {
+		dialog.ShowError(err, g.window)
 		return
 	}
 	eventTemplate := g.eventFor("")
 	g.app.Preferences().SetString("playback.delimiter", g.delimiterEntry.Text)
 	g.app.Preferences().SetString("playback.interval", strings.TrimSpace(g.intervalEntry.Text))
+	g.app.Preferences().SetString("playback.intervals", strings.TrimSpace(g.intervalsEntry.Text))
 
 	ctx, cancel := context.WithCancel(context.Background())
 	g.playMu.Lock()
@@ -386,18 +423,23 @@ func (g *gui) startPlayback() {
 	g.scriptEntry.Disable()
 	g.delimiterEntry.Disable()
 	g.intervalEntry.Disable()
+	g.intervalsEntry.Disable()
 	g.eventNameEntry.Disable()
 	g.eventIDEntry.Disable()
 	g.cancelButton.Enable()
 	g.refreshSendButtons()
 	g.playProgress.SetValue(0)
 	g.playStatus.SetText(fmt.Sprintf("准备发送 %d 段", len(segments)))
-	g.log(fmt.Sprintf("开始定时发送，共 %d 段，间隔 %d 毫秒", len(segments), intervalMilliseconds))
+	intervalDescription := fmt.Sprintf("统一间隔 %d 毫秒", defaultInterval.Milliseconds())
+	if strings.TrimSpace(g.intervalsEntry.Text) != "" {
+		intervalDescription = "各段间隔 " + formatIntervals(intervals) + " 毫秒"
+	}
+	g.log(fmt.Sprintf("开始定时发送，共 %d 段，%s", len(segments), intervalDescription))
 
-	go g.runPlayback(ctx, segments, time.Duration(intervalMilliseconds)*time.Millisecond, eventTemplate)
+	go g.runPlayback(ctx, segments, intervals, eventTemplate)
 }
 
-func (g *gui) runPlayback(ctx context.Context, segments []string, interval time.Duration, eventTemplate sse.Event) {
+func (g *gui) runPlayback(ctx context.Context, segments []string, intervals []time.Duration, eventTemplate sse.Event) {
 	completed := false
 	defer func() {
 		fyne.Do(func() { g.finishPlayback(completed) })
@@ -405,7 +447,7 @@ func (g *gui) runPlayback(ctx context.Context, segments []string, interval time.
 
 	for index, segment := range segments {
 		if index > 0 {
-			timer := time.NewTimer(interval)
+			timer := time.NewTimer(intervals[index-1])
 			select {
 			case <-ctx.Done():
 				if !timer.Stop() {
@@ -469,6 +511,7 @@ func (g *gui) finishPlayback(completed bool) {
 	g.scriptEntry.Enable()
 	g.delimiterEntry.Enable()
 	g.intervalEntry.Enable()
+	g.intervalsEntry.Enable()
 	g.eventNameEntry.Enable()
 	g.eventIDEntry.Enable()
 	g.cancelButton.Disable()
@@ -521,6 +564,14 @@ func (g *gui) log(message string) {
 		lines = lines[:120]
 	}
 	g.logEntry.SetText(strings.Join(lines, "\n"))
+}
+
+func formatIntervals(intervals []time.Duration) string {
+	values := make([]string, len(intervals))
+	for index, interval := range intervals {
+		values[index] = strconv.FormatInt(interval.Milliseconds(), 10)
+	}
+	return strings.Join(values, ",")
 }
 
 func previewText(text string) string {
